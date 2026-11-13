@@ -2,6 +2,7 @@ import {Layout, Txt, Rect, LayoutProps, TxtProps} from '@revideo/2d';
 import {SignalValue, SimpleSignal, useScene, createRef, Reference, Vector2, PossibleVector2} from '@revideo/core';
 import {computed, initial, signal, nodeName} from '@revideo/2d/lib/decorators';
 import {WordBoundary} from '../types';
+import {estimateTextWidth, layoutPhrases} from './subtitlePhrases';
 
 export interface SubtitleBlock {
   startTime: number; // Seconds
@@ -33,8 +34,19 @@ export interface SubtitleConfig {
     maxLines?: number;
   };
   segmentation?: {
-    strategy?: 'sentence' | 'fill' | 'manual';
+    /**
+     * - 'fill': fill each line up to maxCharactersPerLine (character count), then break.
+     * - 'phrase': one sentence at a time; lines are measured in the subtitle font and cut
+     *   after ，、；：… where possible; the line width is min(layout.maxWidth,
+     *   maxCharactersPerLine × fontSize).
+     * 'sentence' and 'manual' currently behave like 'fill'.
+     */
+    strategy?: 'sentence' | 'fill' | 'manual' | 'phrase';
     maxCharactersPerLine?: number;
+    /** 'phrase' only: drop ，、；：。 at the end of each line (default true) */
+    trimTrailingPunctuation?: boolean;
+    /** 'phrase' only: keep a page up through a pause shorter than this before the next page, s (default 0.8) */
+    holdGap?: number;
   };
 }
 
@@ -291,6 +303,11 @@ export class Subtitle extends Layout {
     const config = this.config();
     const maxLines = config.layout?.maxLines ?? 2;
     const maxWidth = config.layout?.maxWidth ?? 1600; // Default max width
+
+    if (config.segmentation?.strategy === 'phrase') {
+      this.pages = this.layoutPhrasePages(boundaries, config, maxLines, maxWidth);
+      return;
+    }
     
     // Simple segmentation logic (fill strategy)
     // Note: Real width measurement requires canvas context, here we approximate or assume monospaced for simplicity
@@ -354,6 +371,35 @@ export class Subtitle extends Layout {
       currentPage.endTime = (lastWord.audioOffset + lastWord.durationMs) / 1000;
       this.pages.push(currentPage);
     }
+  }
+
+  private layoutPhrasePages(boundaries: WordBoundary[], config: SubtitleConfig, maxLines: number, maxWidth: number): SubtitlePage[] {
+    const style = (config.style ?? {}) as Record<string, unknown>;
+    const plain = (value: unknown) => (typeof value === 'function' ? (value as () => unknown)() : value);
+    const fontSize = Number(plain(style.fontSize) ?? 40);
+    const fontFamily = String(plain(style.fontFamily) ?? 'sans-serif');
+    const fontWeight = String(plain(style.fontWeight) ?? 400);
+    const fontStyle = String(plain(style.fontStyle) ?? 'normal');
+    const letterSpacing = Number(plain(style.letterSpacing) ?? 0);
+    const wordSpacing = Number(plain(style.wordSpacing) ?? 10);
+    const maxChars = config.segmentation?.maxCharactersPerLine;
+    const lineWidth = maxChars ? Math.min(maxWidth, maxChars * fontSize) : maxWidth;
+
+    const context = typeof document !== 'undefined' ? document.createElement('canvas').getContext('2d') : null;
+    if (context) {
+      context.font = `${fontStyle} ${fontWeight} ${fontSize}px ${fontFamily}`;
+    }
+    const measure = (text: string) =>
+      (context ? context.measureText(text).width : estimateTextWidth(text, fontSize)) + letterSpacing * [...text].length;
+
+    return layoutPhrases(boundaries, {
+      maxWidth: lineWidth,
+      maxLines,
+      measure,
+      gap: (previous, next) => (this.shouldAddSpace(previous, next) ? wordSpacing : 0),
+      trimTrailingPunctuation: config.segmentation?.trimTrailingPunctuation,
+      holdGap: config.segmentation?.holdGap,
+    });
   }
 
   private renderPage(page: SubtitlePage, config: SubtitleConfig) {

@@ -114,14 +114,26 @@ interface SubtitleConfig {
      * - 'sentence': Try to split at sentence boundaries (., ?, !).
      * - 'fill': Fill the lines up to maxLines/maxWidth, then break.
      * - 'manual': Respect newlines in the source text.
+     * - 'phrase': One sentence at a time (a very short sentence shares the next one's
+     *   page). Lines are measured in the subtitle font, limited to
+     *   min(maxWidth, maxCharactersPerLine × fontSize), and cut after ，、；：… where the
+     *   narration pauses rather than wherever the width runs out (least-cost line
+     *   breaking). Implemented in `client/components/subtitlePhrases.ts`.
+     * ('sentence' and 'manual' are not implemented yet and behave like 'fill'.)
      */
-    strategy?: 'sentence' | 'fill' | 'manual';
+    strategy?: 'sentence' | 'fill' | 'manual' | 'phrase';
     
     /**
      * Preferred maximum characters per line (soft limit).
-     * Used to guide the 'fill' strategy.
+     * Used to guide the 'fill' strategy; 'phrase' turns it into a width (× fontSize).
      */
     maxCharactersPerLine?: number;
+
+    /** 'phrase' only: drop ，、；：。 at the end of each line (default true). */
+    trimTrailingPunctuation?: boolean;
+
+    /** 'phrase' only: keep a page up through a pause shorter than this before the next page, s (default 0.8). */
+    holdGap?: number;
   };
 }
 ```

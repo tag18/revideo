@@ -239,7 +239,11 @@ async function prepareAudio(
     }
     
     audioFilters.push(...atempoFilters);
+    // Reset timestamps to 0 after atrim so downstream time-based filters
+    // (afade, volume eval=frame) measure from the start of the trimmed clip
+    // rather than retaining trimLeft as their starting PTS.
     audioFilters.push(`atrim=start=${trimLeft}:end=${trimRight}`);
+    audioFilters.push('asetpts=PTS-STARTPTS');
     audioFilters.push(`apad=pad_len=${padEnd}`);
     audioFilters.push(`adelay=${padStart}|${padStart}|${padStart}`);
     

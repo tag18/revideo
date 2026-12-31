@@ -41,11 +41,16 @@ export class Scene2D extends GeneratorScene<View2D> implements Inspectable {
     return this.view!;
   }
 
-  public override next(): Promise<void> {
+  public override async next(): Promise<void> {
     this.getView()
       ?.playbackState(this.playback.state)
       .globalTime(this.playback.time);
-    return super.next();
+    await super.next();
+    for (const node of this.registeredNodes.values()) {
+      if (node instanceof Media) {
+        node.settlePlaybackAnchor();
+      }
+    }
   }
 
   public async draw(context: CanvasRenderingContext2D) {
@@ -205,6 +210,11 @@ export class Scene2D extends GeneratorScene<View2D> implements Inspectable {
     // already elapsed. Computed from playback frame to avoid relying on
     // useThread() which is not available outside generator contexts.
     const currentSceneTime = this.playback.frame / this.playback.fps;
+    // Audio started inside a scene's playback is anchored to the frame
+    // counter (Media.getPositionAtFrame): its position and end follow from the
+    // frames played since play(), the same in every render worker.
+    const frame = this.playback.frame;
+    const fps = this.playback.fps;
 
     // Exclude detached nodes (parent() === null). Such nodes were removed
     // from the tree via remove() (e.g., user/engine cleanup of completed SFX)
@@ -229,6 +239,9 @@ export class Scene2D extends GeneratorScene<View2D> implements Inspectable {
         
         // Looping audio should always be included
         if (audio.loop()) return true;
+
+        const finishedAtFrame = (audio as Audio).hasFinishedAtFrame(frame, fps);
+        if (finishedAtFrame !== null) return !finishedAtFrame;
 
         // Use absolute scene-time tracking to detect finished audio.
         // Unlike currentTime/duration check, this is reliable even when
@@ -277,7 +290,8 @@ export class Scene2D extends GeneratorScene<View2D> implements Inspectable {
 
     returnObjects.push(
       ...playingAudios.map(audio => {
-        let currentTime = audio.getCurrentTime();
+        const anchored = (audio as Audio).getPositionAtFrame(frame, fps);
+        let currentTime = anchored ?? audio.getCurrentTime();
         const duration = audio.getDuration();
         const isLooping = audio.loop();
 
@@ -287,8 +301,10 @@ export class Scene2D extends GeneratorScene<View2D> implements Inspectable {
         // thread (common during range-render seek). Without this, looping
         // audio (e.g., BGM) is reported with currentTime=0 at every frame
         // and gets emitted from source offset 0 instead of its true position.
+        // Only needed for audio that is not anchored to the frame counter.
         const playStartedAt = (audio as Audio).getPlayStartedAt();
         if (
+          anchored === null &&
           playStartedAt !== null &&
           duration &&
           duration > 0 &&

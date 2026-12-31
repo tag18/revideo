@@ -302,6 +302,15 @@ async function prepareAudio(
       audioFilters.push(`volume=${asset.volume}`);
     }
 
+    // No sound outlasts this worker's part of the video. A sound whose length
+    // could not be told from the frames would otherwise play to the end of its
+    // file, make this worker's track longer than its frames and delay all the
+    // sound that the following workers render. Timestamps are first counted
+    // from the samples: when adelay pads a clip that was trimmed at its start,
+    // the padding comes out without valid timestamps and atrim would drop it.
+    audioFilters.push('asetpts=N/SR/TB');
+    audioFilters.push(`atrim=end=${(endFrame - startFrame + 1) / fps}`);
+
     ffmpeg.setFfmpegPath(ffmpegSettings.getFfmpegPath());
     
     ffmpeg(resolvedPath)
@@ -328,6 +337,7 @@ async function prepareAudio(
 async function mergeAudioTracks(
   tempDir: string,
   audioFilenames: string[],
+  totalSamples: number,
 ): Promise<void> {
   return new Promise((resolve, reject) => {
     ffmpeg.setFfmpegPath(ffmpegSettings.getFfmpegPath());
@@ -339,7 +349,10 @@ async function mergeAudioTracks(
 
     command
       .complexFilter([
-        `amix=inputs=${audioFilenames.length}:duration=longest:normalize=0`,
+        // Exactly as long as this worker's frames: the workers' tracks are joined end to end, so
+        // a track that came out shorter (no sound reached the worker's last frame) would pull all
+        // later sound earlier.
+        `amix=inputs=${audioFilenames.length}:duration=longest:normalize=0,apad=whole_len=${totalSamples},atrim=end_sample=${totalSamples}`,
       ])
       .outputOptions(['-c:a', 'pcm_s16le'])
       .on('end', () => {
@@ -402,7 +415,11 @@ export async function generateAudio({
   }
 
   if (audioFilenames.length > 0) {
-    await mergeAudioTracks(fullTempDir, audioFilenames);
+    await mergeAudioTracks(
+      fullTempDir,
+      audioFilenames,
+      Math.round(((endFrame - startFrame + 1) * SAMPLE_RATE) / fps),
+    );
   }
 
   return audioFilenames;

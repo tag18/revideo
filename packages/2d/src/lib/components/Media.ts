@@ -5,6 +5,7 @@ import {
   clamp,
   isReactive,
   useLogger,
+  usePlayback,
   useThread,
 } from '@revideo/core';
 import {computed, initial, nodeName, signal} from '../decorators';
@@ -104,6 +105,26 @@ export abstract class Media extends Rect {
   // internal time signal is unreliable (e.g., bound to a thread that no
   // longer ticks during multi-worker render seek).
   protected playStartedAtSeconds: number | null = null;
+
+  // Playback anchored to the frame counter: the playback frame at which the
+  // current play() (or playback-rate change) took effect, the media time at
+  // that frame, the rate, and the time binding installed then. Audio export
+  // computes positions from these (getPositionAtFrame) rather than from the
+  // time signal: the signal follows the thread that called play(), which stops
+  // ticking when that thread ends, and waitFor/tween set a thread's time to
+  // exact event times between frames. Either way the signal drifts from the
+  // frames that the renderer splits between workers.
+  // The position of a play() anchor is completed at the end of its frame
+  // (settlePlaybackAnchor) with the time its thread advanced during that
+  // frame: audio export has always read a sound's first position after that
+  // advance, so single-worker output is unchanged.
+  protected playAnchor: {
+    frame: number;
+    position: number;
+    rate: number;
+    binding: () => number;
+    pending: {clock: () => number; start: number} | null;
+  } | null = null;
 
   public constructor(props: MediaProps) {
     super(props);
@@ -282,7 +303,10 @@ export abstract class Media extends Rect {
         const time = useThread().time;
         const start = time();
         const offset = this.time();
-        this.time(() => this.clampTime(offset + (time() - start) * value));
+        const position = this.getPositionAtFrame() ?? offset;
+        const binding = () => this.clampTime(offset + (time() - start) * value);
+        this.time(binding);
+        this.anchorPlayback(position, value, binding, null);
       }
     }
   }
@@ -399,14 +423,114 @@ ${new Error().stack}
     const playbackRate = this.playbackRate();
     this.playing(true);
     this.playStartedAtSeconds = start;
-    this.time(() => this.clampTime(offset + (time() - start) * playbackRate));
+    const binding = () =>
+      this.clampTime(offset + (time() - start) * playbackRate);
+    this.time(binding);
+    this.anchorPlayback(offset, playbackRate, binding, {
+      clock: () => time(),
+      start,
+    });
   }
 
   public pause() {
     this.playing(false);
     this.playStartedAtSeconds = null;
+    this.playAnchor = null;
     this.time.save();
     this.mediaElement().pause();
+  }
+
+  /**
+   * Media time at a playback frame (by default the current one), computed
+   * from the frame at which playback started instead of from the time signal.
+   * Null when the playback is not anchored: not playing, started outside a
+   * scene's playback, or its time was set directly since.
+   */
+  public getPositionAtFrame(frame?: number, fps?: number): number | null {
+    const elapsed = this.anchoredElapsed(frame, fps);
+    if (elapsed === null) return null;
+    return this.clampTime(elapsed.position);
+  }
+
+  /**
+   * Whether anchored, non-looping media has played to its end by a playback
+   * frame. Null when the playback is not anchored (see getPositionAtFrame).
+   */
+  public hasFinishedAtFrame(frame: number, fps: number): boolean | null {
+    const elapsed = this.anchoredElapsed(frame, fps);
+    if (elapsed === null) return null;
+    if (this.loop()) return false;
+    const duration = this.getDuration();
+    if (!(duration > 0) || !isFinite(duration)) return false;
+    let endTime = this.endTime();
+    if (endTime < 0) {
+      endTime = duration + endTime;
+    }
+    return elapsed.position >= Math.min(endTime, duration);
+  }
+
+  private anchoredElapsed(
+    frame?: number,
+    fps?: number,
+  ): {position: number} | null {
+    const anchor = this.playAnchor;
+    if (!anchor || this.time.context.raw() !== anchor.binding) return null;
+    const at =
+      frame !== undefined && fps !== undefined
+        ? {frame, fps}
+        : Media.currentPlayback();
+    if (!at) return null;
+    return {
+      position:
+        anchor.position + ((at.frame - anchor.frame) / at.fps) * anchor.rate,
+    };
+  }
+
+  /**
+   * Called by the scene at the end of every frame it computes, while
+   * rendering and while seeking: completes the position of a playback started
+   * in that frame with the time its calling thread advanced before the frame
+   * ended (one frame if the thread went on to the next frame, none if it
+   * finished). Audio export has always read a sound's first position after
+   * that advance. Reads only the thread's clock, never the media element, so
+   * every render worker gets the same value.
+   */
+  public settlePlaybackAnchor() {
+    const anchor = this.playAnchor;
+    if (
+      !anchor?.pending ||
+      this.time.context.raw() !== anchor.binding
+    ) {
+      return;
+    }
+    anchor.position +=
+      (anchor.pending.clock() - anchor.pending.start) * anchor.rate;
+    anchor.pending = null;
+  }
+
+  private anchorPlayback(
+    position: number,
+    rate: number,
+    binding: () => number,
+    pending: {clock: () => number; start: number} | null,
+  ) {
+    const at = Media.currentPlayback();
+    this.playAnchor = at
+      ? {frame: at.frame, position, rate, binding, pending}
+      : null;
+  }
+
+  /**
+   * The scene's playback frame, or null outside a scene's playback (where
+   * export falls back to the time signal).
+   */
+  private static currentPlayback(): {frame: number; fps: number} | null {
+    try {
+      const playback = usePlayback();
+      return {frame: playback.frame, fps: playback.fps};
+    } catch {
+      return null;
+    }
   }
 
   /**

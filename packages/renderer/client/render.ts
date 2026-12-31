@@ -10,6 +10,11 @@ declare global {
   interface Window {
     onRenderComplete: () => void;
     onRenderFailed: (msg: string) => void;
+    /**
+     * Exposed by renderVideo: reports the frame count this worker found and
+     * resolves to the count every worker uses.
+     */
+    agreeOnFrameCount?: (count: number) => Promise<number>;
   }
 }
 
@@ -83,6 +88,8 @@ export const render = async (
         renderer.frameToTime(firstWorkerFrame),
         renderer.frameToTime(lastWorkerFrame),
       ] as [number, number],
+      // The frames themselves: converting the times above back to frames is not exact.
+      frameRange: [firstWorkerFrame, lastWorkerFrame] as [number, number],
     };
 
     console.log(
@@ -130,6 +137,15 @@ async function getGlobalFirstAndLastFrame(
       fps,
     };
     lastGlobalFrame = await renderer.getNumberOfFrames(settings);
+    if (window.agreeOnFrameCount) {
+      const counted = lastGlobalFrame;
+      lastGlobalFrame = await window.agreeOnFrameCount(counted);
+      if (lastGlobalFrame !== counted) {
+        console.log(
+          `[renderer-client] counted ${counted} frames; all workers use ${lastGlobalFrame}`,
+        );
+      }
+    }
   }
 
   return {firstGlobalFrame, lastGlobalFrame};

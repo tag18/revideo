@@ -15,6 +15,7 @@ import {Semaphore} from '../utils';
 import {PlaybackManager, PlaybackState} from './PlaybackManager';
 import {PlaybackStatus} from './PlaybackStatus';
 import type {ExporterSettings, Project} from './Project';
+import {getRenderFrameRange} from './renderFrameRange';
 import {SharedWebGLContext} from './SharedWebGLContext';
 import {Stage} from './Stage';
 import type {StageSettings} from './Stage';
@@ -23,6 +24,11 @@ import {TimeEstimator} from './TimeEstimator';
 export interface RendererSettings extends StageSettings {
   name: string;
   range: [number, number];
+  /**
+   * Frames to render, first and last included. When set, it is used instead of
+   * converting `range` back to frames (see {@link getRenderFrameRange}).
+   */
+  frameRange?: [number, number];
   fps: number;
   exporter: ExporterSettings;
   hiddenFolderId?: string;
@@ -277,7 +283,9 @@ export class Renderer {
     this.stage.configure(settings);
     this.playback.fps = settings.fps;
     this.playback.state = PlaybackState.Rendering;
-    const from = this.status.secondsToFrames(settings.range[0]);
+    const [from, last] = getRenderFrameRange(settings, seconds =>
+      this.status.secondsToFrames(seconds),
+    );
     this.frame.current = from;
 
     // Reset
@@ -285,10 +293,7 @@ export class Renderer {
     await this.playback.recalculate();
     await this.playback.reset();
 
-    const to = Math.min(
-      this.playback.duration,
-      this.status.secondsToFrames(settings.range[1]),
-    );
+    const to = Math.min(this.playback.duration, last);
     await this.playback.seek(from);
     if (signal.aborted) return RendererResult.Aborted;
 
@@ -411,17 +416,16 @@ export class Renderer {
     this.stage.configure(settings);
     this.playback.fps = settings.fps;
     this.playback.state = PlaybackState.Rendering;
-    const from = this.status.secondsToFrames(settings.range[0]);
+    const [from, last] = getRenderFrameRange(settings, seconds =>
+      this.status.secondsToFrames(seconds),
+    );
     this.frame.current = from;
 
     await this.reloadScenes(settings);
     await this.playback.recalculate();
     await this.playback.reset();
 
-    const to = Math.min(
-      this.playback.duration,
-      this.status.secondsToFrames(settings.range[1]),
-    );
+    const to = Math.min(this.playback.duration, last);
     await this.playback.seek(from);
 
     const mediaAssets: AssetInfo[][] = [];

@@ -100,6 +100,52 @@ function buildUrl(
 }
 
 /**
+ * Each worker runs the project's timeline once to count its frames and then
+ * takes its share of them. The counts can differ between workers (a scene that
+ * waits for something loading in real time runs longer in one of them), and
+ * then the shares overlap or leave a gap. So the workers report their counts
+ * and all use the largest: a count that is too long only makes the last worker
+ * stop at the real end, one that is too short would cut the video.
+ */
+function createFrameCountAgreement(numOfWorkers: number) {
+  const counts = new Map<number, number>();
+  let resolveAgreed: (count: number) => void = () => {};
+  let rejectAgreed: (error: Error) => void = () => {};
+  const agreed = new Promise<number>((resolve, reject) => {
+    resolveAgreed = resolve;
+    rejectAgreed = reject;
+  });
+  // Nobody waits when the render has a fixed end; a failed worker must not leave an unhandled rejection.
+  agreed.catch(() => {});
+
+  return {
+    submit(workerId: number, count: number): Promise<number> {
+      counts.set(workerId, count);
+      if (counts.size === numOfWorkers) {
+        const values = [...counts.values()];
+        const agreedCount = Math.max(...values);
+        if (Math.min(...values) !== agreedCount) {
+          const list = [...counts.entries()]
+            .sort(([a], [b]) => a - b)
+            .map(([worker, n]) => `worker ${worker}: ${n}`)
+            .join(', ');
+          console.warn(
+            `[render] Workers counted different frame totals (${list}); all use ${agreedCount}`,
+          );
+        }
+        resolveAgreed(agreedCount);
+      }
+      return agreed;
+    },
+    abort(error: Error) {
+      rejectAgreed(error);
+    },
+  };
+}
+
+type FrameCountAgreement = ReturnType<typeof createFrameCountAgreement>;
+
+/**
  * Starts the vite server and creates a puppeteer browser instance
  */
 export async function initBrowserAndServer(
@@ -286,6 +332,7 @@ export async function renderVideoOnPage(
   progressTracker: Map<number, ProgressData>,
   progressCallback?: (worker: number, progress: number) => void,
   logProgress?: boolean,
+  frameCountAgreement?: FrameCountAgreement,
 ) {
   function printProgress() {
     let line = '';
@@ -470,6 +517,11 @@ export async function renderVideoOnPage(
   });
 
   const gotoStart = Date.now();
+  if (frameCountAgreement) {
+    await page.exposeFunction('agreeOnFrameCount', (count: number) =>
+      frameCountAgreement.submit(id, count),
+    );
+  }
   console.log(`[render] Worker ${id}: page.goto start -> ${url}`);
   try {
     await page.goto(url, {waitUntil: 'load'});
@@ -501,6 +553,7 @@ async function initializeBrowserAndStartRendering(
   hiddenFolderId: string,
   variables?: Record<string, unknown>,
   progressCallback?: (worker: number, progress: number) => void,
+  frameCountAgreement?: FrameCountAgreement,
 ) {
   const port =
     (settings.viteBasePort !== undefined ? settings.viteBasePort : 9000) + i;
@@ -532,6 +585,7 @@ async function initializeBrowserAndStartRendering(
     progressTracker,
     progressCallback,
     settings.logProgress,
+    frameCountAgreement,
   );
 }
 
@@ -699,6 +753,7 @@ export async function renderVideo({
   } = getParamDefaultsAndCheckValidity(settings, projectFile);
 
   // Start rendering
+  const frameCountAgreement = createFrameCountAgreement(numOfWorkers);
   const renderPromises = [];
   for (let i = 0; i < numOfWorkers; i++) {
     renderPromises.push(
@@ -712,7 +767,14 @@ export async function renderVideo({
         hiddenFolderId,
         variables,
         settings.progressCallback,
-      ),
+        frameCountAgreement,
+      ).catch(error => {
+        // Workers still waiting for the frame count fail instead of waiting forever.
+        frameCountAgreement.abort(
+          new Error(`Worker ${i} failed before the frame count was agreed`),
+        );
+        throw error;
+      }),
     );
   }
 
